@@ -1,4 +1,4 @@
-name: build ipa
+name: build & release
 
 on:
   push:
@@ -22,6 +22,11 @@ concurrency:
 
 env:
   IPA_PATH: build/Husk.ipa
+  TIPA_PATH: build/Husk.tipa
+  # scripts/build_angle_ios.sh clones WebKit's default branch with no pin, so the
+  # ANGLE build changes whenever WebKit does. Set this to a WebKit commit SHA once
+  # you have a green build, to make ANGLE reproducible. Empty = latest.
+  WEBKIT_REF: ""
 
 jobs:
   build:
@@ -43,6 +48,76 @@ jobs:
         with:
           xcode-version: latest-stable
 
+      # The first build cross-compiles every dependency; later runs reuse them.
+      # Restore the newest cache for these scripts/patches, even if the key is stale.
+      - name: Restore build cache
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            build
+            third_party
+          key: husk-build-${{ runner.os }}-${{ hashFiles('scripts/**', 'patches/**') }}-${{ github.sha }}
+          restore-keys: |
+            husk-build-${{ runner.os }}-${{ hashFiles('scripts/**', 'patches/**') }}-
+            husk-build-${{ runner.os }}-
+
+      # WebKit's ANGLE project links `-weak_framework WebGPU`. WebGPU.framework is a
+      # WebKit-internal framework that Xcode's public SDKs may not ship, so linking
+      # ANGLE on its own fails with "ld: framework 'WebGPU' not found". ANGLE does not
+      # call into it, so an empty stub in the SDK satisfies the linker. It's weakly
+      # linked, so nothing changes at runtime. SDKs that already ship it are left alone.
+      - name: Add WebGPU stub framework to SDKs
+        run: |
+          for sdk in iphoneos iphonesimulator macosx; do
+            SDK_PATH="$(xcrun --sdk "$sdk" --show-sdk-path 2>/dev/null || true)"
+            [ -n "$SDK_PATH" ] || continue
+            FW="$SDK_PATH/System/Library/Frameworks/WebGPU.framework"
+            if [ -e "$FW/WebGPU.tbd" ] || [ -e "$FW/WebGPU" ]; then
+              echo "$sdk SDK already provides WebGPU.framework, skipping"
+              continue
+            fi
+            echo "Adding WebGPU stub to $sdk SDK: $FW"
+            sudo mkdir -p "$FW"
+            sudo tee "$FW/WebGPU.tbd" >/dev/null <<'EOF'
+          --- !tapi-tbd
+          tbd-version:     4
+          targets:         [ arm64-ios, arm64-ios-simulator, x86_64-ios-simulator,
+                             arm64-macos, x86_64-macos ]
+          install-name:    '/System/Library/PrivateFrameworks/WebGPU.framework/WebGPU'
+          current-version: 1
+          exports:         []
+          ...
+          EOF
+          done
+
+      # Root cause of the "framework 'WebGPU' not found" failure: build_angle_ios.sh
+      # clones WebKit HEAD, whose ANGLE project now links WebGPU. Clone it here the
+      # same way the script does (it skips the clone if the directory exists), then
+      # strip the WebGPU link flag from ANGLE's configs. The SDK stub above remains
+      # as a fallback if the flag lives somewhere this doesn't reach.
+      - name: Prepare WebKit/ANGLE tree
+        run: |
+          WK=third_party/gpu/webkit
+          mkdir -p third_party/gpu
+          if [ ! -d "$WK" ]; then
+            git clone --depth 1 --filter=blob:none --sparse https://github.com/WebKit/WebKit.git "$WK"
+          fi
+          cd "$WK"
+          git sparse-checkout set Source/ThirdParty/ANGLE Configurations Tools/Scripts Tools/ccache
+          if [ -n "$WEBKIT_REF" ]; then
+            git fetch --depth 1 --filter=blob:none origin "$WEBKIT_REF"
+            git checkout -q FETCH_HEAD
+          fi
+          echo "WebKit at $(git rev-parse HEAD)"
+          echo "--- WebGPU references in ANGLE/Configurations:"
+          grep -rnE 'WebGPU' Source/ThirdParty/ANGLE Configurations 2>/dev/null | grep -vE '\.(cpp|h|mm|md)[: ]' | head -20 || true
+          FILES="$(grep -rlE '(weak_)?framework +WebGPU' Source/ThirdParty/ANGLE Configurations 2>/dev/null || true)"
+          if [ -n "$FILES" ]; then
+            echo "$FILES" | xargs sed -i '' -E 's/-(weak_)?framework +WebGPU//g'
+            echo "Stripped WebGPU link flag from:"; echo "$FILES"
+          fi
+
       - name: Install build tools
         run: |
           brew update
@@ -59,18 +134,6 @@ jobs:
           rustup target add aarch64-apple-ios
           rustc --version
 
-      # The first build cross-compiles every dependency; later runs reuse them.
-      # Restore the newest cache for these scripts/patches, even if the key is stale.
-      - name: Restore build cache
-        id: cache
-        uses: actions/cache/restore@v4
-        with:
-          path: build
-          key: husk-build-${{ runner.os }}-${{ hashFiles('scripts/**', 'patches/**') }}-${{ github.sha }}
-          restore-keys: |
-            husk-build-${{ runner.os }}-${{ hashFiles('scripts/**', 'patches/**') }}-
-            husk-build-${{ runner.os }}-
-
       - name: Build (scripts/ci_build.sh)
         run: |
           chmod +x scripts/*.sh
@@ -78,17 +141,21 @@ jobs:
 
       - name: Verify IPA
         run: |
-          test -f "$IPA_PATH" || { echo "::error::$IPA_PATH was not produced"; exit 1; }
-          ls -lh "$IPA_PATH"
-          unzip -l "$IPA_PATH" | grep -E 'Payload/.*\.app/Info\.plist' | head -n 1
-          shasum -a 256 "$IPA_PATH" | tee build/Husk.ipa.sha256
+          for f in "$IPA_PATH" "$TIPA_PATH"; do
+            test -f "$f" || { echo "::error::$f was not produced"; exit 1; }
+            ls -lh "$f"
+            unzip -l "$f" | grep -E 'Payload/.*\.app/Info\.plist' | head -n 1
+          done
+          (cd build && shasum -a 256 Husk.ipa Husk.tipa | tee SHA256SUMS.txt)
 
       # Save even if a later step failed, so a multi-hour partial build isn't lost.
       - name: Save build cache
         if: always() && steps.cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
-          path: build
+          path: |
+            build
+            third_party
           key: husk-build-${{ runner.os }}-${{ hashFiles('scripts/**', 'patches/**') }}-${{ github.sha }}
 
       - name: Upload IPA artifact
@@ -97,7 +164,8 @@ jobs:
           name: Husk-ipa
           path: |
             build/Husk.ipa
-            build/Husk.ipa.sha256
+            build/Husk.tipa
+            build/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 30
 
@@ -147,10 +215,11 @@ jobs:
 
             - **SideStore / AltStore:** add the source
               `https://raw.githubusercontent.com/${{ github.repository }}/main/altsource.json`
-            - **Manually:** download `Husk.ipa` below and install it with SideStore, AltStore or TrollStore.
-              It is one IPA for all of them.
+            - **SideStore / AltStore, manually:** download `Husk.ipa` below and install it.
+            - **TrollStore:** download `Husk.tipa`, which has the entitlements TrollStore can't use removed.
 
             Requires iOS 16.0 or later. JIT is required (see the README).
           files: |
             dist/Husk.ipa
-            dist/Husk.ipa.sha256
+            dist/Husk.tipa
+            dist/SHA256SUMS.txt
