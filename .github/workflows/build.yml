@@ -147,6 +147,38 @@ jobs:
               print("already fixed or changed upstream, nothing to patch")
           PY
 
+      # libhuskps4.dylib (the PS4 layer) is built by scripts/build_ps4_ios.sh from two
+      # source trees that aren't in this repo (Bachata-S4 branch `husk`, husk-fex branch
+      # `husk-fex`) and that ci_build.sh never builds, so a clean CI checkout fails with
+      # 'The file "libhuskps4.dylib" couldn't be opened because there is no such file'.
+      # The app is written for builds without it (PS4Store.moduleURL is nil and the UI
+      # says "This copy of Husk doesn't have the PS4 layer"), so build without it: stop
+      # project.yml embedding it and stop package_ipa.sh requiring it. Both edits are
+      # skipped when the dylib is actually present.
+      - name: Build without the PS4 layer
+        run: |
+          if [ -f build/ios-arm64/lib/libhuskps4.dylib ]; then
+            echo "libhuskps4.dylib present, keeping the PS4 layer"
+            exit 0
+          fi
+          python3 - <<'PY'
+          import pathlib, re
+          y = pathlib.Path("src/app/project.yml")
+          s = y.read_text()
+          pat = re.compile(
+              r"      - framework: \.\./\.\./build/ios-arm64/lib/libhuskps4\.dylib\n"
+              r"(?:        [a-zA-Z]+: .*\n)+")
+          s2, n = pat.subn("", s)
+          y.write_text(s2)
+          print("project.yml: removed", n, "libhuskps4 embed entry")
+          k = pathlib.Path("scripts/package_ipa.sh")
+          t = k.read_text()
+          t2 = t.replace(" libANGLE-shared.dylib libhuskps4.dylib; do", " libANGLE-shared.dylib; do")
+          k.write_text(t2)
+          print("package_ipa.sh:", "patched" if t2 != t else "already without libhuskps4")
+          PY
+          grep -n "libhuskps4" src/app/project.yml scripts/package_ipa.sh || echo "no libhuskps4 build dependencies left"
+
       - name: Build (scripts/ci_build.sh)
         run: |
           chmod +x scripts/*.sh
@@ -256,6 +288,9 @@ jobs:
             - **TrollStore:** download `Husk.tipa`, which has the entitlements TrollStore can't use removed.
 
             Requires iOS 16.0 or later. JIT is required (see the README).
+
+            Note: this CI build does not include the PS4 layer (`libhuskps4.dylib`), so PS4
+            games are unavailable. Android apps and games are unaffected.
           files: |
             dist/Husk.ipa
             dist/Husk.tipa
