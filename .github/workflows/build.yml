@@ -87,9 +87,11 @@ jobs:
           brew update
           # meson, ninja, pkg-config, python3, xcodegen, qemu-img (ships with qemu)
           brew install meson ninja pkg-config python3 xcodegen qemu
-          qemu-img --version
-          meson --version
-          xcodegen --version
+          # virglrenderer's meson build (src/gallium/meson.build) requires the `yaml`
+          # module in /opt/homebrew/bin/python3 (Homebrew's Python is "externally
+          # managed", hence the flag).
+          /opt/homebrew/bin/python3 -m pip install --break-system-packages --quiet pyyaml
+          /opt/homebrew/bin/python3 -c "import yaml; print('PyYAML', yaml.__version__)"
 
       - name: Set up Rust (aarch64-apple-ios)
         run: |
