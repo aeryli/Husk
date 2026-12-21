@@ -278,16 +278,9 @@ jobs:
           fail_on_unmatched_files: true
           body: |
             ## Install
-
-            - **SideStore / AltStore:** add the source
-              `https://raw.githubusercontent.com/${{ github.repository }}/main/altsource.json`
-            - **SideStore / AltStore, manually:** download `Husk.ipa` below and install it.
-            - **TrollStore:** download `Husk.tipa`, which has the entitlements TrollStore can't use removed.
-
-            Requires iOS 16.0 or later. JIT is required (see the README).
-
-            Note: this CI build does not include the PS4 layer (`libhuskps4.dylib`), so PS4
-            games are unavailable. Android apps and games are unaffected.
+            
+            - **Sideload:** download `Husk.ipa` and install it.
+            - **TrollStore:** download `Husk.tipa`, and install it (trollstore only).
           files: |
             dist/Husk.ipa
             dist/Husk.tipa
