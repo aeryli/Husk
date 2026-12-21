@@ -121,6 +121,32 @@ jobs:
           chmod +x "$RUNNER_TEMP/shims/xcodebuild"
           echo "$RUNNER_TEMP/shims" >> "$GITHUB_PATH"
 
+      # The app targets iOS 15.5 (TrollStore/Dopamine devices), but ProfileView.swift puts
+      # an `if` directly inside `.toolbar { }`, which needs iOS 16 (ToolbarContentBuilder.
+      # buildIf) and fails to compile: "'buildIf' is only available in iOS 16.0 or newer".
+      # Move the condition inside the ToolbarItem, where it is an ordinary ViewBuilder `if`.
+      # A no-op once the source is fixed upstream. Worth sending as a PR to Husk.
+      - name: Patch ProfileView.swift for iOS 15.5
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          f = pathlib.Path("src/app/Husk/ProfileView.swift")
+          s = f.read_text()
+          old = (
+              "                if account.signedIn {\n"
+              "                    ToolbarItem(placement: .primaryAction) {\n"
+          )
+          new = (
+              "                ToolbarItem(placement: .primaryAction) {\n"
+              "                    if account.signedIn {\n"
+          )
+          if old in s:
+              f.write_text(s.replace(old, new, 1))
+              print("patched", f)
+          else:
+              print("already fixed or changed upstream, nothing to patch")
+          PY
+
       - name: Build (scripts/ci_build.sh)
         run: |
           chmod +x scripts/*.sh
