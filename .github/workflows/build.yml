@@ -62,40 +62,9 @@ jobs:
             husk-build-${{ runner.os }}-${{ hashFiles('scripts/**', 'patches/**') }}-
             husk-build-${{ runner.os }}-
 
-      # WebKit's ANGLE project links `-weak_framework WebGPU`. WebGPU.framework is a
-      # WebKit-internal framework that Xcode's public SDKs may not ship, so linking
-      # ANGLE on its own fails with "ld: framework 'WebGPU' not found". ANGLE does not
-      # call into it, so an empty stub in the SDK satisfies the linker. It's weakly
-      # linked, so nothing changes at runtime. SDKs that already ship it are left alone.
-      - name: Add WebGPU stub framework to SDKs
-        run: |
-          for sdk in iphoneos iphonesimulator macosx; do
-            SDK_PATH="$(xcrun --sdk "$sdk" --show-sdk-path 2>/dev/null || true)"
-            [ -n "$SDK_PATH" ] || continue
-            FW="$SDK_PATH/System/Library/Frameworks/WebGPU.framework"
-            if [ -e "$FW/WebGPU.tbd" ] || [ -e "$FW/WebGPU" ]; then
-              echo "$sdk SDK already provides WebGPU.framework, skipping"
-              continue
-            fi
-            echo "Adding WebGPU stub to $sdk SDK: $FW"
-            sudo mkdir -p "$FW"
-            sudo tee "$FW/WebGPU.tbd" >/dev/null <<'EOF'
-          --- !tapi-tbd
-          tbd-version:     4
-          targets:         [ arm64-ios, arm64-ios-simulator, x86_64-ios-simulator,
-                             arm64-macos, x86_64-macos ]
-          install-name:    '/System/Library/PrivateFrameworks/WebGPU.framework/WebGPU'
-          current-version: 1
-          exports:         []
-          ...
-          EOF
-          done
-
-      # Root cause of the "framework 'WebGPU' not found" failure: build_angle_ios.sh
-      # clones WebKit HEAD, whose ANGLE project now links WebGPU. Clone it here the
-      # same way the script does (it skips the clone if the directory exists), then
-      # strip the WebGPU link flag from ANGLE's configs. The SDK stub above remains
-      # as a fallback if the flag lives somewhere this doesn't reach.
+      # build_angle_ios.sh clones WebKit's default branch with no pin. Clone it here the
+      # same way the script does (it skips the clone when the folder exists) so the
+      # commit is logged and can be pinned with WEBKIT_REF.
       - name: Prepare WebKit/ANGLE tree
         run: |
           WK=third_party/gpu/webkit
@@ -110,13 +79,8 @@ jobs:
             git checkout -q FETCH_HEAD
           fi
           echo "WebKit at $(git rev-parse HEAD)"
-          echo "--- WebGPU references in ANGLE/Configurations:"
-          grep -rnE 'WebGPU' Source/ThirdParty/ANGLE Configurations 2>/dev/null | grep -vE '\.(cpp|h|mm|md)[: ]' | head -20 || true
-          FILES="$(grep -rlE '(weak_)?framework +WebGPU' Source/ThirdParty/ANGLE Configurations 2>/dev/null || true)"
-          if [ -n "$FILES" ]; then
-            echo "$FILES" | xargs sed -i '' -E 's/-(weak_)?framework +WebGPU//g'
-            echo "Stripped WebGPU link flag from:"; echo "$FILES"
-          fi
+          # Drop leftovers of earlier failed ANGLE builds restored from the cache.
+          rm -rf Source/ThirdParty/ANGLE/ANGLE.xcarchive
 
       - name: Install build tools
         run: |
@@ -134,14 +98,13 @@ jobs:
           rustup target add aarch64-apple-ios
           rustc --version
 
-      # build_angle_ios.sh runs `env -i PATH=$PATH xcodebuild ...`, so a shim earlier on
-      # PATH can add a setting to just the ANGLE build. Newer WebKit ANGLE references
-      # symbols that live in WebKit-internal frameworks absent from the public SDK
-      # (the WebGPU stub exports nothing, and the link flag may be stripped above), so
-      # the dylib fails with "ld: symbol(s) not found". Allowing undefined symbols lets
-      # it link; they resolve lazily at load time and are never reached on Husk's
-      # Metal-only path. WARNING_LDFLAGS is passed to ld and, unlike OTHER_LDFLAGS,
-      # doesn't clash with the alias flags the script's second pass sets.
+      # Why ANGLE failed to link: WebKit's ANGLE builds a WebGPU (wgpu) backend by
+      # default (ENABLE_WEBGL_WEBGPU = YES in Configurations/Base.xcconfig). That
+      # backend calls into WebGPU.framework, a WebKit-internal framework the public
+      # iOS SDK doesn't ship, hence "framework 'WebGPU' not found" and then
+      # "symbol(s) not found". Husk only uses ANGLE as EGL/GLES over Metal, so turn
+      # the backend off. build_angle_ios.sh runs `env -i PATH=$PATH xcodebuild ...`,
+      # so a shim earlier on PATH can add the setting to the ANGLE build only.
       - name: Install xcodebuild shim for ANGLE
         run: |
           mkdir -p "$RUNNER_TEMP/shims"
@@ -149,7 +112,7 @@ jobs:
           #!/bin/bash
           case " $* " in
             *" -scheme ANGLE "*)
-              exec /usr/bin/xcodebuild "$@" 'WARNING_LDFLAGS=$(inherited) -Wl,-undefined,dynamic_lookup' ;;
+              exec /usr/bin/xcodebuild "$@" ENABLE_WEBGL_WEBGPU=NO ;;
           esac
           exec /usr/bin/xcodebuild "$@"
           EOF
