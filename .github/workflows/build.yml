@@ -1,4 +1,4 @@
-name: build & release
+name: Build & Release
 
 on:
   push:
@@ -134,10 +134,56 @@ jobs:
           rustup target add aarch64-apple-ios
           rustc --version
 
+      # build_angle_ios.sh runs `env -i PATH=$PATH xcodebuild ...`, so a shim earlier on
+      # PATH can add a setting to just the ANGLE build. Newer WebKit ANGLE references
+      # symbols that live in WebKit-internal frameworks absent from the public SDK
+      # (the WebGPU stub exports nothing, and the link flag may be stripped above), so
+      # the dylib fails with "ld: symbol(s) not found". Allowing undefined symbols lets
+      # it link; they resolve lazily at load time and are never reached on Husk's
+      # Metal-only path. WARNING_LDFLAGS is passed to ld and, unlike OTHER_LDFLAGS,
+      # doesn't clash with the alias flags the script's second pass sets.
+      - name: Install xcodebuild shim for ANGLE
+        run: |
+          mkdir -p "$RUNNER_TEMP/shims"
+          cat > "$RUNNER_TEMP/shims/xcodebuild" <<'EOF'
+          #!/bin/bash
+          case " $* " in
+            *" -scheme ANGLE "*)
+              exec /usr/bin/xcodebuild "$@" 'WARNING_LDFLAGS=$(inherited) -Wl,-undefined,dynamic_lookup' ;;
+          esac
+          exec /usr/bin/xcodebuild "$@"
+          EOF
+          chmod +x "$RUNNER_TEMP/shims/xcodebuild"
+          echo "$RUNNER_TEMP/shims" >> "$GITHUB_PATH"
+
       - name: Build (scripts/ci_build.sh)
         run: |
           chmod +x scripts/*.sh
           ./scripts/ci_build.sh
+
+      # The build scripts hide most compiler/linker output; on failure, show the
+      # parts that explain it and keep the full logs.
+      - name: Show failure details
+        if: failure()
+        run: |
+          for f in build/logs/*.log; do
+            [ -f "$f" ] || continue
+            if grep -qaE "error:|Undefined symbols|^ld: " "$f"; then
+              echo "::group::$f"
+              grep -a -B2 -A40 "Undefined symbols" "$f" | head -150 || true
+              grep -aE "error:|^ld: |FAILED" "$f" | head -40 || true
+              echo "::endgroup::"
+            fi
+          done
+
+      - name: Upload build logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          path: build/logs/
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Verify IPA
         run: |
